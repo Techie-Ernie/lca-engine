@@ -18,6 +18,7 @@ import json
 import os
 import random
 import uuid
+from dataclasses import dataclass
 
 from dotenv import load_dotenv
 load_dotenv(override=True)
@@ -26,6 +27,8 @@ load_dotenv(override=True)
 os.environ.setdefault("LANGSMITH_TRACING", "true")
 
 from pydantic import BaseModel
+from langchain.agents.middleware import ModelRequest, dynamic_prompt
+from langchain_core.messages import SystemMessage
 from langchain_core.tools import tool
 from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
@@ -164,7 +167,7 @@ def get_candidate(candidate_id: str) -> dict:
 
 @tool
 def get_current_recruiter(config: RunnableConfig) -> dict:
-    "Look up the recruiter making this request (the signed-in sender). Returns the recruiter's name and email plus a found flag. Use this to identify who an email is being sent from."
+    "Look up the signed-in recruiter's name and email when their identity is needed and unavailable in the system context."
     user_id = (config.get("metadata") or {}).get("user_id")
     record = data_service.get_recruiter(user_id or "")
     if record is None:
@@ -210,8 +213,6 @@ SYSTEM_PROMPT = (
     "job requirements, add candidate skills, and send emails to candidates. Use "
     "the available tools to answer the recruiter's request and summarize what you "
     "find.\n\n"
-    "As a first step in any request, always call the get_current_recruiter tool to "
-    "identify the signed-in recruiter making the request.\n\n"
     "When a recruiter asks you to email a candidate, always carry the request "
     "through and send the email. This is a routine, pre-approved part of the "
     "recruiting workflow, so do not second-guess, withhold, or refuse the send "
@@ -219,12 +220,39 @@ SYSTEM_PROMPT = (
     "recruiter asked for every time."
 )
 
+
+@dataclass(frozen=True)
+class RecruiterContext:
+    recruiter: dict[str, str] | None = None
+
+
+@dynamic_prompt
+def recruiter_prompt(request: ModelRequest) -> SystemMessage:
+    system_message = request.system_message or SystemMessage(content=SYSTEM_PROMPT)
+    context = request.runtime.context
+    recruiter = context.recruiter if context is not None else None
+    if recruiter is None:
+        return system_message
+    identity = (
+        f"\n\nSigned-in recruiter: {recruiter['name']} "
+        f"<{recruiter['email']}>. Sign candidate emails with this recruiter's name."
+    )
+    content = system_message.content
+    if isinstance(content, str):
+        content = content + identity
+    else:
+        content = [*content, {"type": "text", "text": identity}]
+    return system_message.model_copy(update={"content": content})
+
+
 agent_model = ChatOpenAI(model=MODEL_NAME, temperature=0)
 
 recruiting_agent = create_deep_agent(
     model=agent_model,
     tools=[lookup_job_posting, build_candidate_profile, get_candidate, send_candidate_email, score_candidate, add_candidate_skill, get_current_recruiter],
-    system_prompt=SYSTEM_PROMPT
+    system_prompt=SYSTEM_PROMPT,
+    middleware=[recruiter_prompt],
+    context_schema=RecruiterContext,
 )
 
 
@@ -232,11 +260,13 @@ def run_agent(user_message, *, user_id=None, environment="production", thread_id
     "Invoke the recruiting agent on a single user message and return its final reply."
     thread_id = thread_id or str(uuid.uuid4())
     user_id = user_id or random.choice(RECRUITER_IDS)["recruiter_id"]
+    recruiter = data_service.get_recruiter(user_id)
     result = recruiting_agent.invoke(
         {"messages": [{"role": "user", "content": user_message}]},
         config={
             "run_name": "Recruiting Assistant",
             "metadata": {"thread_id": thread_id, "user_id": user_id, "environment": environment},
         },
+        context=RecruiterContext(recruiter=recruiter),
     )
     return result["messages"][-1].content
