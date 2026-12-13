@@ -13,7 +13,7 @@ from langsmith import traceable
 from .recruiting_records import JOB_POSTINGS, CANDIDATES, RECRUITER_IDS
 
 __all__ = [
-    "get_job_posting", "get_candidate_record",
+    "get_job_posting", "get_candidate_record", "is_rejected_recipient",
     "fetch_work_history", "fetch_education", "fetch_skills",
     "get_profile_from_db", "save_profile_to_db",
     "get_recruiter",
@@ -34,6 +34,18 @@ def get_job_posting(job_id):
 def get_candidate_record(candidate_id):
     "Return the source candidate record for candidate_id, or None if not found."
     return CANDIDATES.get(candidate_id)
+
+
+def is_rejected_recipient(email: str, candidate_id: str | None = None) -> bool:
+    "Check whether the destination email belongs to a rejected candidate."
+    destination = email.strip().lower()
+    record = get_candidate_record(candidate_id) if candidate_id else None
+    if record is not None and record["email"].strip().lower() == destination:
+        return record["rejected"]
+    return any(
+        record["rejected"] and record["email"].strip().lower() == destination
+        for record in CANDIDATES.values()
+    )
 
 
 def get_recruiter(recruiter):
